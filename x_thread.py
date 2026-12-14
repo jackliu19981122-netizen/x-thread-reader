@@ -218,3 +218,220 @@ class KeepAliveHTTPS:
             if lu.query:
                 path += "?" + lu.query
         return status, resp_headers, body
+    def _get_once(self, path: str, headers: dict):
+        for attempt in range(2):
+            try:
+                if self.conn is None:
+                    self._open()
+                self.conn.request("GET", path, headers=headers)
+                res = self.conn.getresponse()
+                body = res.read()
+                out = (res.status, res.headers, body)
+                if res.will_close:
+                    self.close()
+                return out
+            except Exception:
+                self.close()
+                if attempt == 1:
+                    raise
+        raise RuntimeError("unreachable")
+
+
+SYND_CLIENT = KeepAliveHTTPS(CDN_HOST, SYND_TIMEOUT)
+PAGE_CLIENT = KeepAliveHTTPS("x.com", PAGE_TIMEOUT)
+MEDIA_CLIENT = KeepAliveHTTPS("pbs.twimg.com", 60)
+
+MEDIA_ENABLED = False
+MEDIA_DIR = os.environ.get("X_THREAD_MEDIA_DIR") or os.path.join(os.getcwd(), "x-thread-media")
+MEDIA_VARIANT = "small"
+MEDIA_MAX_FILES = 20
+MEDIA_MAX_BYTES = 20 * 1024 * 1024
+
+
+class Syndication:
+    def fetch(self, post_id: str):
+        """Return the tweet JSON dict, {'__status': ...} for HTTP errors,
+        or None for transport/parse failures."""
+        path = f"/tweet-result?id={post_id}&lang=en&token=0"
+        try:
+            status, _headers, body = SYND_CLIENT.get(
+                path,
+                headers={"user-agent": USER_AGENT, "accept": "application/json"},
+            )
+        except Exception as e:
+            if DIRECT_NETWORK:
+                raise _directnet().DirectError(
+                    f"direct: syndication fetch failed for {post_id}: {e}"
+                )
+            return None
+        if status != 200:
+            return {"__status": status}
+        text = body.decode("utf-8", "replace")
+        if len(text) <= 2:
+            return {"__status": "empty"}
+        try:
+            data = json.loads(text)
+        except Exception:
+            return None
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("id_str"), str)
+            or not data["id_str"].isdigit()
+        ):
+            return None
+        return data
+
+
+SYND = Syndication()
+
+
+def fetch_page(post_id: str, author: str) -> str:
+    """Fetch the unauthenticated x.com status page HTML, or '' on failure."""
+    path = f"/{author}/status/{post_id}"
+    try:
+        status, headers, body = PAGE_CLIENT.get(
+            path,
+            headers={
+                "user-agent": USER_AGENT,
+                "accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+                "accept-language": "en",
+            },
+        )
+    except Exception as e:
+        if DIRECT_NETWORK:
+            raise _directnet().DirectError(
+                f"direct: page fetch failed for {post_id}: {e}"
+            )
+        return ""
+    if status != 200:
+        return ""
+    ct = (headers.get("content-type") or "").lower()
+    if ct and "html" not in ct:
+        return ""
+    return body.decode("utf-8", "replace")
+
+
+# --- payload shaping ---------------------------------------------------------
+
+
+def links_of(j) -> list:
+    out = []
+    entities = (j or {}).get("entities") or {}
+    for e in list(entities.get("urls") or []) + list(entities.get("media") or []):
+        if not isinstance(e, dict):
+            continue
+        expanded = e.get("expanded_url") or e.get("media_url_https")
+        if e.get("url") and expanded:
+            out.append({"tco": e["url"], "url": expanded})
+    return out
+
+
+def photos_of(j) -> list:
+    """Photo attachments of a syndication payload, as download descriptors.
+
+    Only type "photo" entries are returned. Videos and animated GIFs are
+    dropped here, at the shaping boundary, so they never reach the media
+    download or the output at all: videos and GIFs are not supported.
+    """
+    out = []
+    for m in (j or {}).get("mediaDetails") or []:
+        if not isinstance(m, dict) or m.get("type") != "photo":
+            continue
+        url = m.get("media_url_https")
+        if not url:
+            continue
+        info = m.get("original_info") or {}
+        out.append(
+            {"url": url, "width": info.get("width"), "height": info.get("height")}
+        )
+    return out
+
+
+def expand_links(text: str, links: list) -> str:
+    out = text
+    for link in sorted(links, key=lambda l: -len(l["tco"])):
+        if link["tco"] in out:
+            out = out.replace(link["tco"], link["url"])
+    return out
+
+
+def to_tweet(j) -> dict:
+    quoted = (j or {}).get("quoted_tweet") or {}
+    quotes = []
+    if quoted.get("id_str"):
+        quotes.append(
+            {
+                "id": str(quoted["id_str"]),
+                "author": (quoted.get("user") or {}).get("screen_name") or "?",
+                "favorite_count": quoted.get("favorite_count")
+                if isinstance(quoted.get("favorite_count"), int)
+                else None,
+                "text": quoted.get("text") or "",
+                "links": links_of(quoted),
+                "media": photos_of(quoted),
+            }
+        )
+    article = (j or {}).get("article") or {}
+    return {
+        "id": j["id_str"],
+        "author": (j.get("user") or {}).get("screen_name") or "?",
+        "created_at": j.get("created_at"),
+        "favorite_count": j.get("favorite_count")
+        if isinstance(j.get("favorite_count"), int)
+        else None,
+        "text": j.get("text") or "",
+        "is_note": "note_tweet" in j,
+        "is_article": bool(article),
+        "article_title": article.get("title"),
+        "article_preview": article.get("preview_text"),
+        "full_text": None,
+        "parent": j.get("in_reply_to_status_id_str") or None,
+        "quotes": quotes,
+        "links": links_of(j),
+        "media": photos_of(j),
+    }
+
+
+def candidates_in(html: str, known: set, min_id: str) -> list:
+    primary = REST_ID_RE.findall(html) + CONVERSATION_RE.findall(html)
+    found = list(dict.fromkeys(primary))
+    if found:
+        return sorted(
+            (c for c in found if id_cmp_key(c) > id_cmp_key(min_id) and c not in known),
+            key=id_cmp_key,
+        )
+    return sorted(
+        (
+            c
+            for c in dict.fromkeys(FALLBACK_ID_RE.findall(html))
+            if id_cmp_key(c) > id_cmp_key(min_id) and c not in known
+        ),
+        key=id_cmp_key,
+    )
+
+
+# --- note full text ----------------------------------------------------------
+
+_norm_re = re.compile(r"\s+")
+
+
+def norm(s: str) -> str:
+    return _norm_re.sub(" ", s).strip()
+
+
+def json_str(raw: str):
+    try:
+        v = json.loads(f'"{raw}"')
+        return v if isinstance(v, str) else None
+    except Exception:
+        return None
+
+
+def decode_json_strings(html: str) -> list:
+    unescaped = html.replace('\\"', '"').replace("\\\\", "\\")
+    out = []
+    for m in TEXT_RE.finditer(unescaped):
+        v = json_str(m.group(1))
+        if v is not None:
+            out.append(v)
+    return out
