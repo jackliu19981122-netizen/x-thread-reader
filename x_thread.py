@@ -435,8 +435,7 @@ def decode_json_strings(html: str) -> list:
         if v is not None:
             out.append(v)
     return out
-    return out
-
+    
 
 def note_key(text: str) -> str:
     normalized = norm(text)
@@ -658,3 +657,223 @@ def build(start_id: str) -> Thread:
 
     # The start page is fetched once here and reused below (down-walk seed,
     # reply enumeration and note completion all read from the same cache).
+    start_post = next((p for p in t.posts if p["id"] == start_id), None) or next(
+        (p for p in t.ancestors if p["id"] == start_id), None
+    )
+    start_html = ""
+    if start_post:
+        start_html = load_page(start_id, start_post["author"])
+    t.start_page_ok = bool(start_html)
+
+    # Feature 1, down: extend the author's self-chain to its end.
+    for hop in range(MAX_HOPS):
+        if not t.posts:
+            break
+        newest = max(t.posts, key=lambda p: id_cmp_key(p["id"]))["id"]
+        cands = []
+        for attempt in range(PAGE_ATTEMPTS):
+            html = load_page(newest, t.posts[0]["author"])
+            cands = candidates_in(html, known, newest)
+            if cands:
+                break
+            dlog(f"thin page for {newest} len={len(html)} attempt={attempt}")
+            time.sleep(1.5 * (attempt + 1))
+        if not cands:
+            break
+        added = probe(t, cands, known)
+        dlog(f"hop{hop}: cands={len(cands)} added={added}")
+        if not added:
+            break
+    dlog(f"down-walk: posts={len(t.posts)} replies={len(t.replies)} excluded={t.excluded}")
+
+    # Feature 2: replies visible on the start page.
+    if start_html:
+        extra = candidates_in(start_html, known, "0")
+        if extra:
+            probe(t, extra, known)
+
+    # Feature 4: complete note tweets from their pages. Article posts take
+    # the parallel path added in this port (title and preview only arrive
+    # via syndication, the body lives in the page's content_state blocks).
+    for p in t.posts:
+        if p["is_article"]:
+            page_html = load_page(p["id"], p["author"])
+            full = article_full_text(page_html, p["article_title"], p["article_preview"])
+            if full:
+                p["full_text"] = full
+                dlog(f"article completed: {p['id']} -> {len(full)} chars")
+            else:
+                t.uncompleted_longform += 1
+            continue
+        if not p["is_note"]:
+            continue
+        page_html = load_page(p["id"], p["author"])
+        full = note_full_text(page_html, p["text"])
+        if full and len(full) > len(p["text"]):
+            p["full_text"] = full
+            seen = {l["tco"] for l in p["links"]}
+            for link in links_from_html(page_html):
+                if link["tco"] not in seen:
+                    p["links"].append(link)
+            dlog(f"note completed: {p['id']} {len(p['text'])} -> {len(full)}")
+        else:
+            t.uncompleted_longform += 1
+
+    t.posts.sort(key=lambda p: id_cmp_key(p["id"]))
+    t.replies.sort(key=lambda p: id_cmp_key(p["id"]))
+
+    # Feature 3: follow quotes until no new quote appears.
+    post_ids = {p["id"] for p in t.posts}
+    info = {}
+    for p in t.posts:
+        for q in p["quotes"]:
+            info[q["id"]] = {"q": q, "quote_of": p["id"]}
+    order = list(info.keys())
+    done = set()
+    i = 0
+    while i < len(order):
+        qid = order[i]
+        i += 1
+        if qid in done:
+            continue
+        done.add(qid)
+        j = SYND.fetch(qid)
+        if j and "__status" not in j:
+            entry = info.get(qid)
+            if entry:
+                entry["q"]["author"] = (j.get("user") or {}).get("screen_name") or entry["q"]["author"]
+                entry["q"]["text"] = j.get("text") or entry["q"]["text"]
+                entry["q"]["links"] = links_of(j)
+                entry["q"]["media"] = photos_of(j)
+                if isinstance(j.get("favorite_count"), int):
+                    entry["q"]["favorite_count"] = j["favorite_count"]
+            qt = j.get("quoted_tweet") or {}
+            if qt.get("id_str"):
+                nid = str(qt["id_str"])
+                if nid not in info:
+                    info[nid] = {
+                        "q": {
+                            "id": nid,
+                            "author": (qt.get("user") or {}).get("screen_name") or "?",
+                            "favorite_count": qt.get("favorite_count")
+                            if isinstance(qt.get("favorite_count"), int)
+                            else None,
+                            "text": qt.get("text") or "",
+                            "links": links_of(qt),
+                            "media": photos_of(qt),
+                        },
+                        "quote_of": qid,
+                    }
+                    order.append(nid)
+    dlog(f"quoted walk: {len(info)} unique, {len(done)} refetched")
+    for qid in order:
+        if qid in post_ids or any(c["id"] == qid for c in t.quoted):
+            continue
+        entry = info.get(qid)
+        if entry:
+            t.quoted.append({**entry["q"], "quote_of": entry["quote_of"]})
+
+    dlog(f"build total: ms={int((time.time() - t0) * 1000)}")
+    return t
+
+
+# --- media download (opt-in, --media) ----------------------------------------
+# Photos only: videos and animated GIFs never reach this code (photos_of
+# drops them). Downloads are the small variant; each JSON record also
+# carries the medium URL so the reader can escalate on its own. Files land
+# under MEDIA_DIR/<post id>/ and an existing file is reused, not refetched.
+
+
+def _media_path(post_id: str, index: int, url: str) -> str:
+    ext = os.path.splitext(urlparse(url).path)[1].lower()
+    if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+        ext = ".jpg"
+    return os.path.join(MEDIA_DIR, post_id, f"{index}-{MEDIA_VARIANT}{ext}")
+
+
+def _fav_suffix(p: dict) -> str:
+    n = p.get("favorite_count")
+    return f" · fav {n}" if isinstance(n, int) else ""
+
+
+def _media_line(f: dict) -> str:
+    dims = f"{f['width']}x{f['height']}" if f.get("width") and f.get("height") else ""
+    return f"[media] photo {dims} -> {f['path']}".replace("  ", " ")
+
+
+def fetch_media(posts) -> list:
+    """Download photos for an iterable of post/quoted dicts, setting
+    p["media_files"] on each that has any. Returns failure notes.
+    A transport failure in direct mode raises DirectError (exit 4);
+    HTTP errors and oversize bodies degrade to notes in both modes."""
+    notes = []
+    failed = 0
+    count = 0
+    capped = False
+    for p in posts:
+        files = []
+        for i, m in enumerate(p.get("media") or []):
+            if count >= MEDIA_MAX_FILES:
+                capped = True
+                break
+            path = _media_path(p["id"], i + 1, m["url"])
+            if not (os.path.isfile(path) and os.path.getsize(path) > 0):
+                req = urlparse(m["url"]).path + f"?name={MEDIA_VARIANT}"
+                try:
+                    status, _h, body = MEDIA_CLIENT.get(
+                        req,
+                        headers={"user-agent": USER_AGENT, "accept": "image/*,*/*"},
+                    )
+                except Exception as e:
+                    if DIRECT_NETWORK:
+                        raise _directnet().DirectError(
+                            f"direct: media fetch failed for post {p['id']}: {e}"
+                        )
+                    failed += 1
+                    continue
+                if status != 200 or not body or len(body) > MEDIA_MAX_BYTES:
+                    failed += 1
+                    continue
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "wb") as fh:
+                    fh.write(body)
+            count += 1
+            files.append(
+                {
+                    "type": "photo",
+                    "width": m.get("width"),
+                    "height": m.get("height"),
+                    "path": path,
+                    "url": m["url"],
+                    "medium_url": m["url"] + "?name=medium",
+                }
+            )
+        if files:
+            p["media_files"] = files
+    if capped:
+        notes.append(
+            f"media download stopped after {MEDIA_MAX_FILES} files (run cap); "
+            "later images were not fetched."
+        )
+    if failed:
+        notes.append(f"{failed} image(s) could not be downloaded.")
+    return notes
+
+
+# --- rendering ---------------------------------------------------------------
+
+
+def post_text(p: dict) -> str:
+    return expand_links(p.get("full_text") or p["text"], p["links"])
+
+
+def render(t: Thread) -> str:
+    head = (
+        f"[x-thread] @{t.posts[0]['author']} / {len(t.posts)} posts / "
+        f"root={t.posts[0]['id']} / start={t.start_id}"
+    )
+    lines = [head]
+    for i, p in enumerate(t.posts):
+        lines += ["", f"{i + 1}. {p['id']} · {p.get('created_at') or '?'}{_fav_suffix(p)}", post_text(p)]
+        for f in p.get("media_files") or []:
+            lines.append(_media_line(f))
