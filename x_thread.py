@@ -435,3 +435,226 @@ def decode_json_strings(html: str) -> list:
         if v is not None:
             out.append(v)
     return out
+    return out
+
+
+def note_key(text: str) -> str:
+    normalized = norm(text)
+    normalized = re.sub(r"\s*https?://t\.co/\w+\s*$", "", normalized, flags=re.I)
+    normalized = re.sub(r"…\s*$", "", normalized).strip()
+    return normalized[:120]
+
+
+def note_full_text(html: str, truncated: str):
+    texts = [t for t in decode_json_strings(html) if len(t) > len(truncated) + 20]
+    if not texts:
+        return None
+    key = note_key(truncated)
+    if not key:
+        return None
+    starts = [t for t in texts if norm(t).startswith(key)]
+    if not starts:
+        return None
+    return max(starts, key=len)
+
+
+def links_from_html(html: str) -> list:
+    un = html.replace('\\"', '"').replace("\\\\", "\\")
+    out, seen = [], set()
+    for m in EXPANDED_RE.finditer(un):
+        url = json_str(m.group(1))
+        tco = json_str(m.group(2))
+        if url is None or tco is None or not tco.startswith("https://t.co/"):
+            continue
+        if tco in seen:
+            continue
+        seen.add(tco)
+        out.append({"tco": tco, "url": url})
+    return out
+
+
+# --- article full text (addition in this port, not in the original) -----------
+# Article posts carry only a title and preview in the syndication payload.
+# The page HTML embeds the article as Draft.js style content_state blocks,
+# so the body can be rebuilt exactly, block by block, in order.
+
+
+def _extract_json_array(text: str, start: int):
+    """Return the JSON array starting at text[start] == '[', bracket matched
+    with string awareness, or None."""
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start, len(text)):
+        c = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            continue
+        if c == '"':
+            in_str = True
+        elif c == "[":
+            depth += 1
+        elif c == "]":
+            depth -= 1
+            if depth == 0:
+                try:
+                    return json.loads(text[start : i + 1])
+                except Exception:
+                    return None
+    return None
+
+
+def article_code_blocks(page_html: str) -> list:
+    """Code blocks in an article render as x-article-code divs in the page
+    HTML, outside content_state. Extract their plain text in order."""
+    un = page_html.replace('\\"', '"').replace("\\\\", "\\")
+    codes = []
+    for m in re.finditer(r'class="x-article-code group', un):
+        pre_start = un.find("<pre", m.start())
+        if pre_start < 0:
+            continue
+        pre_end = un.find("</pre>", pre_start)
+        if pre_end < 0:
+            continue
+        text = htmlmod.unescape(re.sub(r"<[^>]+>", "", un[pre_start:pre_end])).strip()
+        if text and text not in codes:
+            codes.append(text)
+    return codes
+
+
+def article_full_text(html: str, title, preview):
+    un = html.replace('\\"', '"').replace("\\\\", "\\")
+    idx = un.find('"content_state"')
+    if idx < 0:
+        return None
+    bidx = un.find('"blocks":', idx)
+    if bidx < 0:
+        return None
+    start = un.find("[", bidx)
+    if start < 0:
+        return None
+    blocks = _extract_json_array(un, start)
+    if not blocks:
+        return None
+    parts = []  # ("text", str) or ("atomic", None) placeholders, in order
+    for b in blocks:
+        if not isinstance(b, dict):
+            continue
+        btype = b.get("type") or "unstyled"
+        text = b.get("text") or ""
+        if btype == "atomic":
+            parts.append(("atomic", None))
+            continue
+        if not text.strip():
+            continue
+        parts.append(("text", f"## {text}" if btype.startswith("header") else text))
+    texts = [v for kind, v in parts if kind == "text"]
+    if not texts:
+        return None
+    if preview:
+        plain = re.sub(r"^## ", "", "\n\n".join(texts), flags=re.M)
+        if not norm(plain).startswith(norm(preview)[:40]):
+            return None
+    # Splice code blocks in. With exactly one, it belongs at the last
+    # atomic block (the usual "paste this prompt" position). With several,
+    # append them at the end in order rather than guess positions.
+    codes = article_code_blocks(html)
+    atomic_at = [i for i, (kind, _) in enumerate(parts) if kind == "atomic"]
+    if len(codes) == 1 and atomic_at:
+        parts[atomic_at[-1]] = ("text", f"```\n{codes[0]}\n```")
+    elif codes:
+        for code in codes:
+            parts.append(("text", f"```\n{code}\n```"))
+    body = "\n\n".join(v for kind, v in parts if kind == "text")
+    if title and norm(title) not in norm(body):
+        body = f"# {title}\n\n{body}"
+    return body
+
+
+# --- thread assembly ---------------------------------------------------------
+
+
+class Thread:
+    def __init__(self, start_id: str):
+        self.start_id = start_id
+        self.posts = []
+        self.ancestors = []
+        self.replies = []
+        self.quoted = []
+        self.excluded = 0
+        self.start_page_ok = True
+        self.uncompleted_longform = 0
+        self.media_notes = []
+
+
+def adopt(t: Thread, post: dict, known: set) -> bool:
+    if post["author"] == t.posts[0]["author"]:
+        if post["parent"] and any(p["id"] == post["parent"] for p in t.posts):
+            t.posts.append(post)
+            known.add(post["id"])
+            return True
+    elif post["parent"] and post["parent"] in known:
+        t.replies.append(post)
+        known.add(post["id"])
+        return False
+    t.excluded += 1
+    known.add(post["id"])
+    return False
+
+
+def probe(t: Thread, ids: list, known: set) -> int:
+    added = 0
+    for post_id in ids:
+        j = SYND.fetch(post_id)
+        if not j or "__status" in j:
+            t.excluded += 1
+            known.add(post_id)
+            continue
+        if adopt(t, to_tweet(j), known):
+            added += 1
+    return added
+
+
+def build(start_id: str) -> Thread:
+    t0 = time.time()
+    t = Thread(start_id)
+    known = set()
+    pages = {}
+
+    def load_page(post_id: str, author: str) -> str:
+        key = f"{author}/{post_id}"
+        if key in pages:
+            return pages[key]
+        html = fetch_page(post_id, author)
+        if html:
+            pages[key] = html
+        return html
+
+    # Feature 1, up: walk to the root.
+    cur = start_id
+    while cur and cur not in known and len(t.posts) < 500:
+        known.add(cur)
+        j = SYND.fetch(cur)
+        if not j or "__status" in j:
+            t.excluded += 1
+            break
+        t.posts.append(to_tweet(j))
+        cur = t.posts[-1]["parent"]
+    if not t.posts:
+        raise LookupError("start post unavailable")
+    t.posts.sort(key=lambda p: id_cmp_key(p["id"]))
+    dlog(f"up-walk: start={start_id} posts={len(t.posts)} root={t.posts[0]['id']}")
+
+    # Split other authors on the start path out of the body.
+    root_author = t.posts[0]["author"]
+    t.ancestors = [p for p in t.posts if p["author"] != root_author]
+    if t.ancestors:
+        t.posts = [p for p in t.posts if p["author"] == root_author]
+
+    # The start page is fetched once here and reused below (down-walk seed,
+    # reply enumeration and note completion all read from the same cache).
